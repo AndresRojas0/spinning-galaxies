@@ -7,6 +7,7 @@ body {
   color: #fff;
   font: 10pt lucida console, monospace;
   margin: 0;
+  overflow: hidden;
 }
 
 a {
@@ -20,9 +21,7 @@ a:hover {
 canvas {
   border-width: 0;
 
-  position: absolute; left: 50%; top: 50%; /* magic vertical-align */
-  margin-left: -960px; /* width / 2 */
-  margin-top: -540px; /* height / 2 */
+  position: absolute; left: 0; top: 0;
 
   image-rendering: optimizeSpeed;
   -webkit-interpolation-mode: nearest-neighbor;
@@ -43,3 +42,115 @@ ul {
 #resolutions {
   right: 16px;
 }
+
+/* ===== Panel de diales (dials.js) ===== */
+.gx-controls {
+  --gx-blue: #99dff4;
+  --gx-accent: #ffb300;
+  --gx-bg: #0e0e0e;
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000;
+  box-sizing: border-box;
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 14px 8px max(4px, env(safe-area-inset-bottom));
+  font-family: 'Orbitron', 'Lucida Console', monospace;
+  color: var(--gx-accent);
+  background: linear-gradient(to top, rgba(0,0,0,.8) 55%, rgba(0,0,0,0));
+  pointer-events: none;           /* el degradado deja pasar el mouse al canvas */
+}
+.gx-controls > * { pointer-events: auto; }
+.gx-controls button, .gx-controls input { font-family: inherit; }
+
+.gx-toolbar {
+  position: fixed; top: 0; left: 0; right: 0; box-sizing: border-box;
+  display: flex; align-items: flex-start; justify-content: center; gap: 8px;
+  padding: max(6px, env(safe-area-inset-top)) 8px 16px;
+  background: linear-gradient(to bottom, rgba(0,0,0,.8) 60%, rgba(0,0,0,0));
+  pointer-events: none;
+}
+.gx-toolbar > * { pointer-events: auto; }
+.gx-controls.collapsed .gx-toolbar { background: none; justify-content: flex-end; }
+.gx-toolbar-items { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px 10px; }
+.gx-group { display: inline-flex; align-items: center; gap: 3px; }
+.gx-group-label { font-size: 9px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--gx-blue); opacity: .8; margin-right: 3px; }
+
+.gx-btn {
+  background: rgba(14,14,14,.85); color: var(--gx-blue);
+  border: 1px solid var(--gx-blue); border-radius: 999px;
+  padding: 3px 9px; font-size: 11px; line-height: 1.3; cursor: pointer;
+}
+.gx-btn:hover { background: rgba(153,223,244,.15); }
+.gx-btn[aria-pressed="true"] { background: var(--gx-accent); border-color: var(--gx-accent); color: #0e0e0e; }
+.gx-hide { flex: none; }
+.gx-controls.collapsed .gx-toolbar-items,
+.gx-controls.collapsed .gx-row { display: none; }
+
+.gx-row { display: flex; align-items: flex-end; justify-content: center; gap: clamp(6px, 3vw, 36px); }
+.gx-col { display: flex; flex-direction: column; align-items: center; }
+.gx-side { width: min(26vw, 150px); }
+.gx-center { width: min(42vw, 230px); }
+.gx-cap { margin-top: 0; font-size: 9px; letter-spacing: 2px; text-transform: uppercase; color: var(--gx-blue); opacity: .85; text-align: center; }
+
+/* dial */
+.gx-dial { display: block; width: 100%; height: auto; overflow: visible; touch-action: none; user-select: none; -webkit-user-select: none; }
+.gx-outer { fill: none; stroke: var(--gx-blue); opacity: .4; }
+.gx-track { fill: none; stroke: #364c52; stroke-width: 5; stroke-linecap: round; }
+.gx-buffer { fill: none; stroke: var(--gx-blue); stroke-width: 2; opacity: .6; }
+.gx-prog { fill: none; stroke: var(--gx-accent); stroke-width: 5; stroke-linecap: round; opacity: .9; }
+.gx-tick { stroke: var(--gx-blue); stroke-width: 1.5; opacity: .5; }
+.gx-tick.major { stroke-width: 2.5; opacity: .95; }
+.gx-well { fill: #000; }
+.gx-face { fill: var(--gx-bg); stroke: var(--gx-blue); stroke-width: 2; cursor: grab; }
+.gx-knob:active .gx-face { cursor: grabbing; }
+.gx-pointer { stroke: var(--gx-blue); stroke-width: 1.5; opacity: .35; pointer-events: none; }
+.gx-marker { fill: var(--gx-bg); stroke: var(--gx-accent); stroke-width: 2.5; pointer-events: none; }
+.gx-val  { fill: var(--gx-accent); font-size: 21px; font-weight: 700; text-anchor: middle; pointer-events: none; }
+.gx-val.big { font-size: 27px; }
+.gx-sub  { fill: var(--gx-blue); font-size: 9px; letter-spacing: 1px; text-anchor: middle; pointer-events: none; }
+.gx-note { fill: var(--gx-blue); font-size: 8px; letter-spacing: 1px; text-anchor: middle; opacity: .8; pointer-events: none; }
+
+/* transporte */
+.gx-transport { position: relative; display: flex; justify-content: center; align-items: center; gap: 8px; margin-top: -18%; }
+.gx-tbtn {
+  position: relative; width: 42px; height: 42px; padding: 0; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: rgba(14,14,14,.85); color: var(--gx-blue);
+  border: 1px solid var(--gx-blue); border-radius: 50%;
+}
+.gx-tbtn:hover { background: rgba(153,223,244,.15); }
+.gx-tbtn svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; pointer-events: none; }
+.gx-tbtn.active { color: var(--gx-accent); border-color: var(--gx-accent); }
+.gx-tbtn.play { width: 48px; height: 48px; }
+.gx-badge { position: absolute; top: -7px; right: -7px; font-size: 9px; color: #0e0e0e; background: var(--gx-accent); border-radius: 8px; padding: 0 4px; pointer-events: none; }
+.gx-badge:empty { display: none; }
+
+/* duración */
+.gx-duration { display: inline-flex; align-items: center; justify-content: center; gap: 5px; margin: 0; font-size: 10px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--gx-blue); }
+.gx-duration input {
+  width: 54px; padding: 1px 4px; text-align: center; font-size: 12px;
+  background: var(--gx-bg); color: var(--gx-accent);
+  border: 1px solid var(--gx-blue); border-radius: 6px;
+}
+
+@media (max-width: 480px) {
+  .gx-side { width: 27vw; }
+  .gx-cap { font-size: 7.5px; letter-spacing: 1px; }
+  .gx-btn { padding: 3px 7px; }
+}
+
+.gx-ztext { min-width: 54px; text-align: center; font-size: 11px; color: var(--gx-accent); }
+
+@media (max-width: 480px) {
+  .gx-group-label { display: none; }
+  .gx-toolbar-items { gap: 5px 6px; }
+  .gx-row { gap: 4px; }
+  .gx-center { width: min(46vw, 190px); }
+  .gx-side { width: 24vw; }
+  .gx-tbtn { width: 34px; height: 34px; }
+  .gx-tbtn.play { width: 40px; height: 40px; }
+  .gx-tbtn svg { width: 18px; height: 18px; }
+  .gx-transport { gap: 6px; margin-top: -20%; }
+  .gx-cap { font-size: 7px; letter-spacing: .5px; }
+  .gx-hide { align-self: flex-start; }
+}
+
+.gx-group, .gx-duration { flex: none; white-space: nowrap; }

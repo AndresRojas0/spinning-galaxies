@@ -1,8 +1,111 @@
 # Spinning Galaxies
 
-This is my _why Day project where I decided to convert the XScreensaver, Galaxy, that comes with many Linux distributions, from C to JavaScript source, animated by HTML5's canvas element.
+Spinning Galaxies es una versión en JavaScript + HTML5 Canvas del salvapantallas
+*Galaxy* de XScreensaver: galaxias de estrellas que colisionan, giran y se
+recombinan en tiempo real. Corre en el navegador sin build ni servidor: se abre
+`index.html` y se pulsa **Start!**.
 
-## Authors
+## Proyecto original
+
+El programa viene de una cadena de ports que arranca en una Amiga y termina en
+el navegador:
+
+- **Amiga / EGS (Cluster)**: versión original de Uli Siegmund.
+- **C / Intuition**: port de Harald Backert.
+- **X11 / xlockmore**: port e incorporación de Hubert Feyrer.
+- **JavaScript / Canvas**: port de Paul Sarando. El código de canvas y jQuery se
+  inspiró en el script de kathack.com de Alex Leone, David Nufer y David Truong.
+
+La simulación reproduce la física del original: cada galaxia tiene un núcleo y
+un disco de estrellas; las estrellas se atraen, las galaxias colisionan y el
+color de cada estrella depende de su velocidad. El bucle de dibujo usa
+`requestAnimationFrame` y un `canvas` 2D.
+
+## Actualización: panel de diales y línea de tiempo
+
+Esta versión reemplaza el play/pause dibujado sobre el canvas por un **panel de
+diales** construido con GSAP Draggable (`dials.js`) y agrega una **línea de
+tiempo determinista** para poder retroceder y saltar a cualquier instante.
+
+### Línea de tiempo y keyframes (`galaxy.js`)
+
+- La simulación separa el **estado que se dibuja** (`sim.live`) del **estado que
+  genera keyframes en segundo plano** (`sim.builder`).
+- Cada `K` pasos se guarda un *snapshot* (`Float64Array`) con posiciones y
+  velocidades de galaxias y estrellas. `K` se ajusta según la cantidad de
+  estrellas (10..200) para que reconstruir un instante cueste siempre parecido.
+- Para mostrar un paso se restaura el keyframe más cercano y se simulan hacia
+  adelante los pasos que faltan. Retroceder o saltar limpia las trazas.
+- La memoria de keyframes está acotada (`KEYFRAME_BUDGET`, 192 MB); de ahí sale
+  la duración máxima efectiva, que puede ser menor que 120 s si hay muchas
+  estrellas.
+- La orientación de la vista (`rot_x`, `rot_y`, `rot_z`, paneo) **no** se guarda
+  en los keyframes: una inclinación manual sobrevive al scrub. El auto-giro se
+  aplica solo durante la reproducción, no al saltar.
+- `GalaxyAPI` expone `getStatus`, `setPlayback`, `seek`, `setDuration`,
+  `setView`, `setSpin`, `setSpinZ`, `togglePause`, `restart` y `onFrame`.
+
+### Panel de diales (`dials.js`)
+
+- **Dial central de tiempo**: arco de 270°, de 0 a la duración. Al tocarlo se
+  pausa; al soltarlo retoma el sentido y la velocidad que tenía. El arco celeste
+  exterior muestra hasta dónde está calculada la simulación.
+- **Transporte**: back / play-pause / forward. Toques repetidos en back o forward
+  escalan la velocidad x1 → x2 → x4 → x8 → x1.
+- **Duración editable**: 1 a 120 s (el tope baja si hay muchas estrellas).
+- **Diales de inclinación X (izquierda) e Y (derecha)**: giro libre de 360° con
+  escala discreta de 5, 15, 30 o 45 grados y unidad en grados o radianes. Tomar
+  el dial Y detiene el auto-giro.
+- **Barra superior**: unidad, paso, auto-giro, giro Z (con botón para detenerlo),
+  nueva simulación y ocultar/mostrar el panel.
+- El panel no bloquea el canvas: solo sus controles capturan el puntero.
+
+### Interacción
+
+- **Mouse**: botón izquierdo arrastrando inclina la vista; botón derecho
+  arrastrando horizontalmente suma velocidad de giro en Z; dos botones a la vez,
+  doble click mantenido o botón central arrastrando mueven el centro.
+- **Táctil**: un dedo inclina la vista; dos dedos mueven el centro.
+- **Teclado**: `P` pausa/reanuda; flechas arriba/abajo hacen zoom; `Left`/`Right`
+  suman giro Z; `S`/`W` apagan/encienden el auto-giro; `Alt+Up`/`Alt+Down` mueven
+  el centro; `C` recentra.
+
+## Cómo ejecutar
+
+No hay build, dependencias de npm ni servidor:
+
+1. Abrir `index.html` en un navegador moderno.
+2. Ajustar los parámetros del formulario (delay, duración, estrellas, color,
+   trazas, giro) y pulsar **Start!**.
+
+Archivos principales:
+
+| Archivo | Rol |
+| --- | --- |
+| `index.html` | Página y orden de carga. |
+| `galaxy.js` | Física, keyframes, dibujo, entrada y `GalaxyAPI`. |
+| `dials.js` | Panel de diales (GSAP Draggable) y sincronización con la API. |
+| `styles.css` | Estilos del canvas y del panel. |
+| `lib/` | GSAP 3.15.1, Draggable e InertiaPlugin. |
+| `jquery.min.js` | jQuery 1.5.1 (solo para el formulario inicial). |
+
+## Controles (resumen)
+
+| Acción | Control |
+| --- | --- |
+| Pausa / reanuda (recuerda sentido y velocidad) | `P` o botón play/pause |
+| Adelantar / retroceder | Botones forward / back (x1 → x2 → x4 → x8) |
+| Saltar en el tiempo | Dial central |
+| Cambiar duración | Campo "Duración" (1..120 s) |
+| Inclinar la vista | Diales X / Y, o arrastrar con el botón izquierdo |
+| Auto-giro | `S` / `W` o botón "Auto-giro" |
+| Giro en Z | `Left` / `Right`, arrastre con botón derecho o botón "Giro Z" |
+| Zoom | Flechas arriba / abajo |
+| Mover el centro | `Alt+Up` / `Alt+Down`, dos botones, botón central o doble click mantenido |
+| Recentrar | `C` |
+| Mostrar / ocultar panel | Botón ▾ / ▴ |
+
+## Créditos y licencia
 
 Originally done by Uli Siegmund <uli@wombat.okapi.sub.org> on Amiga for EGS in Cluster
 Port from Cluster/EGS to C/Intuition by Harald Backert
@@ -13,4 +116,3 @@ Port to JavaScript by Paul Sarando
 Permission to use, copy, modify, and distribute this software and its documentation for any purpose and without fee is hereby granted, provided that the above copyright notice appear in all copies and that both that copyright notice and this permission notice appear in supporting documentation.
 
 This file is provided AS IS with no warranties of any kind.  The author shall have no liability with respect to the infringement of copyrights, trade secrets or any patents by this file or any part thereof.  In no event will the author be liable for any lost revenue or profits or other special, indirect and consequential damages.
-

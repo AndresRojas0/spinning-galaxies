@@ -21,6 +21,11 @@
  * other special, indirect and consequential damages.
  *
  * Revision History:
+ * 27-Nov-26: Andres: se reemplaza el play/pause dibujado en el canvas por un panel de
+ *            diales (GSAP Draggable, ver dials.js): dial de tiempo (0..duración) con
+ *            back/play/forward (x1,x2,x4,x8) y dos diales de inclinación (X e Y).
+ *            La simulación guarda keyframes para poder retroceder y saltar a cualquier
+ *            instante de forma determinista.
  * 19-Aug-11: Paul Sarando
  *            Converted from C source to JavaScript,
  *            with some canvas and jQuery code inspired by kathack.com
@@ -53,13 +58,14 @@ function NRAND( n ) {
     return Math.round( Math.random() * (n - 1) );
 }
 
-var delay = 10;
+var delay = 10;      /* ms por paso de simulación a velocidad 1x  (pasos/seg = 1000 / delay) */
 var batchcount = 2; /* Original -5. */
-var cycles = 250;
+var duration = 10;   /* Andres: duración de la línea de tiempo en segundos (editable desde el panel). */
 var tracks = false;
 var spin = true;
-var simu = true; //Andres: variable simu para ejecutar o detener simulación.
-var simuback = false; //Andres: variable simuback para playback.
+var spinZ = 0;            /* Andres: velocidad de rotación en el eje Z (rad/s, + = horario) */
+var MAX_SPINZ = 6;
+var SPINZ_KEY_STEP = 0.25; /* incremento por cada pulsación de Left/Right */
 
 function FLOATRAND() {
     return Math.random();
@@ -82,8 +88,8 @@ var DELTAT = (MAX_IDELTAT * 0.0001);
 
 var GALAXYRANGESIZE = 0.1;
 var GALAXYMINSIZE = 0.15;
-var QCONS = 0.00006674; 
-/* Andres: original 0.001, gravitational constant 6.674x10^-11 Nm^2/kg^2 = 0.00000000006674, 
+var QCONS = 0.00006674;
+/* Andres: original 0.001, gravitational constant 6.674x10^-11 Nm^2/kg^2 = 0.00000000006674,
 used 6.674x10^-11 x 10^6 */
 
 var COLORBASE = 16;
@@ -91,46 +97,342 @@ var COLORBASE = 16;
 var NUMCOLORS = 1365;
 var COLORSTEP = Math.round( 0xFFF / NUMCOLORS )
 
+var MAX_DURATION = 120;      /* Andres: tope de la duración editable (segundos). */
+var KEYFRAME_BUDGET = 192e6; /* Andres: memoria máxima (bytes) para los keyframes. */
 
-function XPoint() {
-    this.x = 0;
-    this.y = 0;
-    this.z = 0; //Andres: agrega punto z
+
+/* ------------------------------------------------------------------------
+ * Estado de la simulación (Andres)
+ *
+ * Para poder moverse libremente en el tiempo (retroceder, saltar con el dial) la
+ * simulación es determinista: el estado inicial se guarda como keyframe 0 y cada
+ * K pasos se guarda otro keyframe (posiciones y velocidades de galaxias y
+ * estrellas). Para mostrar el paso n se restaura el keyframe floor(n/K)*K y se
+ * simulan hacia adelante los pasos que faltan.
+ * ------------------------------------------------------------------------ */
+var sim = {
+    live: null,        /* estado que se dibuja */
+    builder: null,     /* estado que avanza en segundo plano generando keyframes */
+    kf: [],            /* keyframes: kf[i] es el estado en el paso i*K */
+    K: 20,             /* pasos entre keyframes */
+    maxKf: 100,        /* máximo de keyframes que entran en el presupuesto de memoria */
+    liveStep: 0,       /* paso que muestra el estado live */
+    tPos: 0,           /* posición en la línea de tiempo (pasos, continuo) */
+    totalSteps: 0,     /* duración en pasos */
+    stepsPerSec: 100,
+    dir: 0,            /* 0 pausa, 1 adelante, -1 atrás */
+    speed: 1,          /* multiplicador de velocidad: 1, 2, 4, 8 */
+    dirty: true,       /* hay que volver a dibujar */
+    clearTracks: false
+};
+
+function newGalaxyState( n ) {
+    return {
+        n: n, mass: 0, col: "#FFF",
+        pos: new Float64Array( 3 ), vel: new Float64Array( 3 ),
+        spos: new Float64Array( 3 * n ), svel: new Float64Array( 3 * n )
+    };
 }
 
-function Star() {
-    this.pos = {
-        x:0.0,
-        y:0.0,
-        z:0.0
-    };
-    this.vel = {
-        x:0.0,
-        y:0.0,
-        z:0.0
-    };
+function cloneState( S ) {
+    var c = { g: [] };
+    for( var i = 0; i < S.g.length; i++ ) {
+        var s = S.g[i], d = newGalaxyState( s.n );
+        d.mass = s.mass;
+        d.col = s.col;
+        d.pos.set( s.pos ); d.vel.set( s.vel );
+        d.spos.set( s.spos ); d.svel.set( s.svel );
+        c.g.push( d );
+    }
+    return c;
 }
 
-function Galaxy() {
-    this.mass = 0;
-    this.stars = [];
-    this.oldpoints = [];
-    this.newpoints = [];
-    this.pos = {
-        x:0.0,
-        y:0.0,
-        z:0.0
-    };
-    this.vel = {
-        x:0.0,
-        y:0.0,
-        z:0.0
-    };
-    this.galcol = "#FFF";
+function stateLength( S ) {
+    var len = 0;
+    for( var i = 0; i < S.g.length; i++ ) {
+        len += 6 + 6 * S.g[i].n;
+    }
+    return len;
 }
+
+function captureState( S, buf ) {
+    var o = 0;
+    for( var i = 0; i < S.g.length; i++ ) {
+        var g = S.g[i], m = 3 * g.n;
+        buf.set( g.pos, o ); o += 3;
+        buf.set( g.vel, o ); o += 3;
+        buf.set( g.spos, o ); o += m;
+        buf.set( g.svel, o ); o += m;
+    }
+}
+
+function restoreState( S, buf ) {
+    var o = 0;
+    for( var i = 0; i < S.g.length; i++ ) {
+        var g = S.g[i], m = 3 * g.n;
+        g.pos.set( buf.subarray( o, o + 3 ) ); o += 3;
+        g.vel.set( buf.subarray( o, o + 3 ) ); o += 3;
+        g.spos.set( buf.subarray( o, o + m ) ); o += m;
+        g.svel.set( buf.subarray( o, o + m ) ); o += m;
+    }
+}
+
+function snapshot( S ) {
+    var buf = new Float64Array( stateLength( S ) );
+    captureState( S, buf );
+    return buf;
+}
+
+/* Un paso de física. Es la misma integración que tenía draw_galaxy() (mismo orden de
+ * actualización), pero separada del dibujo para poder avanzar/retroceder sin pintar. */
+function physicsStep( S ) {
+    var gals = S.g, ng = gals.length;
+    var d, i, j, k;
+    var eps = 1 / (EPSILON * sqrt_EPSILON * DELTAT * DELTAT * QCONS);
+    var dt2q = DELTAT * DELTAT * QCONS;
+
+    for( i = 0; i < ng; ++i ) {
+        var gt = gals[i], n = gt.n, sp = gt.spos, sv = gt.svel;
+
+        for( j = 0; j < n; ++j ) {
+            var j3 = 3 * j;
+            var px = sp[j3], py = sp[j3 + 1], pz = sp[j3 + 2];
+            var v0 = sv[j3], v1 = sv[j3 + 1], v2 = sv[j3 + 2];
+
+            for( k = 0; k < ng; ++k ) {
+                var gk = gals[k], kp = gk.pos;
+                var d0 = kp[0] - px;
+                var d1 = kp[1] - py;
+                var d2 = kp[2] - pz;
+
+                d = d0 * d0 + d1 * d1 + d2 * d2;
+                if( d > EPSILON ) {
+                    d = gk.mass / (d * Math.sqrt( d )) * dt2q;
+                } else {
+                    d = gk.mass / (eps * Math.sqrt( eps ));
+                }
+
+                v0 += d0 * d;
+                v1 += d1 * d;
+                v2 += d2 * d;
+            }
+
+            sv[j3] = v0; sv[j3 + 1] = v1; sv[j3 + 2] = v2;
+            sp[j3] = px + v0; sp[j3 + 1] = py + v1; sp[j3 + 2] = pz + v2;
+        }
+
+        for( k = i + 1; k < ng; ++k ) {
+            var gtk = gals[k];
+            var e0 = gtk.pos[0] - gt.pos[0];
+            var e1 = gtk.pos[1] - gt.pos[1];
+            var e2 = gtk.pos[2] - gt.pos[2];
+
+            d = e0 * e0 + e1 * e1 + e2 * e2;
+            if( d > EPSILON ) {
+                d = 1 / (d * Math.sqrt( d )) * DELTAT * QCONS;
+            } else {
+                d = 1 / (EPSILON * sqrt_EPSILON) * DELTAT * QCONS;
+            }
+
+            e0 *= d;
+            e1 *= d;
+            e2 *= d;
+            gt.vel[0] += e0 * gtk.mass;
+            gt.vel[1] += e1 * gtk.mass;
+            gt.vel[2] += e2 * gtk.mass;
+            gtk.vel[0] -= e0 * gt.mass;
+            gtk.vel[1] -= e1 * gt.mass;
+            gtk.vel[2] -= e2 * gt.mass;
+        }
+
+        gt.pos[0] += gt.vel[0] * DELTAT;
+        gt.pos[1] += gt.vel[1] * DELTAT;
+        gt.pos[2] += gt.vel[2] * DELTAT;
+    }
+}
+
+/* Último paso que se puede mostrar con los keyframes calculados hasta ahora. */
+function frontier() {
+    return Math.min( sim.totalSteps, sim.kf.length * sim.K - 1 );
+}
+
+/* Calcula keyframes en segundo plano (con un presupuesto de milisegundos por cuadro). */
+function buildAhead( budgetMs ) {
+    var needKf = Math.ceil( sim.totalSteps / sim.K );
+    if( sim.kf.length - 1 >= needKf ) {
+        return;
+    }
+    var t0 = performance.now(), K = sim.K;
+    while( sim.kf.length - 1 < needKf && performance.now() - t0 < budgetMs ) {
+        for( var s = 0; s < K; s++ ) {
+            physicsStep( sim.builder );
+        }
+        sim.kf.push( snapshot( sim.builder ) );
+    }
+}
+
+function maxDuration() {
+    var steps = (sim.maxKf - 2) * sim.K;
+    return Math.max( 1, Math.min( MAX_DURATION, Math.floor( steps / sim.stepsPerSec ) ) );
+}
+
+function applyDuration( sec ) {
+    sec = Math.min( Math.max( sec, 1 ), maxDuration() );
+    duration = sec;
+    sim.totalSteps = Math.round( sec * sim.stepsPerSec );
+    if( sim.tPos > sim.totalSteps ) {
+        sim.tPos = sim.totalSteps;
+        if( sim.dir > 0 ) {
+            sim.dir = 0;
+            sim.speed = 1;
+        }
+    }
+    sim.dirty = true;
+    return sec;
+}
+
+/* Lleva el estado live al paso indicado (que debe estar dentro de frontier()). */
+function moveTo( step ) {
+    var S = sim.live, K = sim.K;
+    var forward = step >= sim.liveStep;
+
+    if( !(forward && step - sim.liveStep <= 2 * K) ) {
+        var ki = Math.floor( step / K );
+        restoreState( S, sim.kf[ki] );
+        sim.liveStep = ki * K;
+    }
+    while( sim.liveStep < step ) {
+        physicsStep( S );
+        sim.liveStep++;
+    }
+    if( !forward ) {
+        sim.clearTracks = true;
+    }
+    sim.dirty = true;
+}
+
+function tick( dt ) {
+    var gp = universe;
+
+    if( spin ) {
+        gp.rot_y += 0.02 * sim.stepsPerSec * dt; /* 0.02 rad por paso, como en el original */
+        if( gp.rot_y > Math.PI ) {
+            gp.rot_y -= 2 * Math.PI;
+        }
+        sim.dirty = true;
+    }
+
+    if( spinZ !== 0 ) {
+        gp.rot_z += spinZ * dt;
+        if( gp.rot_z > Math.PI ) { gp.rot_z -= 2 * Math.PI; }
+        if( gp.rot_z < -Math.PI ) { gp.rot_z += 2 * Math.PI; }
+        sim.dirty = true;
+    }
+
+    buildAhead( Math.round( sim.tPos ) > frontier() ? 14 : 4 );
+
+    var front = frontier();
+    if( sim.dir !== 0 ) {
+        sim.tPos += sim.dir * sim.speed * sim.stepsPerSec * dt;
+        if( sim.dir < 0 && sim.tPos <= 0 ) {
+            sim.tPos = 0;
+            sim.dir = 0; sim.speed = 1;
+        } else if( sim.dir > 0 && sim.tPos >= sim.totalSteps ) {
+            sim.tPos = sim.totalSteps;
+            sim.dir = 0; sim.speed = 1;
+        } else if( sim.dir > 0 && sim.tPos > front ) {
+            sim.tPos = front; /* espera a que se calculen más keyframes */
+        }
+    }
+
+    var target = Math.max( 0, Math.min( Math.round( sim.tPos ), front ) );
+    if( target !== sim.liveStep ) {
+        moveTo( target );
+    }
+}
+
+/* ------------------------------------------------------------------------
+ * API para el panel de diales (dials.js)
+ * ------------------------------------------------------------------------ */
+var GalaxyAPI = {
+    onFrame: null,
+    _st: { t: 0, duration: 0, maxDuration: 0, buffered: 0, waiting: false,
+           dir: 0, speed: 1, rotX: 0, rotY: 0, spin: true, spinZ: 0 },
+
+    getStatus: function() {
+        var st = this._st, sps = sim.stepsPerSec;
+        st.t = sim.tPos / sps;
+        st.duration = sim.totalSteps / sps;
+        st.maxDuration = maxDuration();
+        st.buffered = frontier() / sps;
+        st.waiting = Math.round( sim.tPos ) > frontier();
+        st.dir = sim.dir;
+        st.speed = sim.speed;
+        st.rotX = universe.rot_x;
+        st.rotY = universe.rot_y;
+        st.spin = spin;
+        st.spinZ = spinZ;
+        return st;
+    },
+
+    /* dir: 0 pausa, 1 adelante, -1 atrás.  speed: 1, 2, 4, 8 */
+    setPlayback: function( dir, speed ) {
+        if( dir > 0 && sim.tPos >= sim.totalSteps ) {
+            sim.tPos = 0; /* al darle play al final, reinicia */
+        }
+        if( dir < 0 && sim.tPos <= 0 ) {
+            dir = 0;
+        }
+        sim.dir = dir;
+        sim.speed = dir === 0 ? 1 : (speed || 1);
+    },
+
+    /* Salta a un instante (segundos), sin tocar el estado de reproducción. */
+    seek: function( sec ) {
+        sim.tPos = Math.min( Math.max( sec * sim.stepsPerSec, 0 ), sim.totalSteps );
+    },
+
+    setDuration: function( sec ) {
+        return applyDuration( sec );
+    },
+
+    /* Orientación de la vista en radianes (null/undefined = no cambiar). */
+    setView: function( rx, ry ) {
+        if( rx !== null && rx !== undefined ) { universe.rot_x = rx; }
+        if( ry !== null && ry !== undefined ) { universe.rot_y = ry; }
+        sim.dirty = true;
+    },
+
+    setSpin: function( on ) {
+        spin = !!on;
+    },
+
+    /* Velocidad de rotación en Z (rad/s). addSpinZ suma (+ horario, - antihorario). */
+    setSpinZ: function( v ) {
+        spinZ = Math.min( Math.max( v, -MAX_SPINZ ), MAX_SPINZ );
+        if( Math.abs( spinZ ) < 1e-9 ) { spinZ = 0; }
+    },
+    addSpinZ: function( dv ) {
+        this.setSpinZ( spinZ + dv );
+    },
+
+    /* P: pausa / reanuda (recuerda sentido y velocidad que tenía). */
+    togglePause: function() {
+        if( sim.dir !== 0 ) {
+            this._resume = { dir: sim.dir, speed: sim.speed };
+            this.setPlayback( 0, 1 );
+        } else {
+            var r = this._resume || { dir: 1, speed: 1 };
+            this.setPlayback( r.dir, r.speed );
+        }
+    },
+
+    restart: function() {
+        startover();
+    }
+};
 
 var canvas_el, canvas_ctx;
-var a = 20; //Parámetro para Menú de Comandos.
 function Universe() {
     this.mat = new Array( new Array(3), new Array(3), new Array(3) ); /* Movement of stars(?) */
     this.scale = 0.0; /* Scale */
@@ -145,113 +447,122 @@ function Universe() {
     this.rot_y = 0.0; /* rotation of eye around center of universe, around y-axis*/
     this.rot_x = 0.0; /* rotation of eye around center of universe, around x-axis */
     this.rot_z = 0.0; /* rotation of eye around center of universe, around z-axis */
+    this.panx = 0; /* Andres: desplazamiento del centro de la visualización (px) */
+    this.pany = 0;
 
     this.onReady = function( parentNode ) {
         canvas_el = document.createElement( 'canvas' );
-        canvas_el.width = 1366; /*Andres: Original 1024*/
-        canvas_el.height = 768; /*Andres: Original 768*/
+        canvas_el.width = document.documentElement.clientWidth || window.innerWidth || 1366;
+        canvas_el.height = document.documentElement.clientHeight || window.innerHeight || 768;
         canvas_el.style.cssText = 'background-color: black; position: absolute; z-index: 500;';
         canvas_ctx = canvas_el.getContext( '2d' );
-        
+
         parentNode.appendChild( canvas_el );
 
-        var drag = false; //Para los mouse listener crea: drag, dragStart, dragEnd.
-        var dragStart;
-        var dragEnd;
         var gp = universe; //Para manipular el movimiento (spin).
 
-        
-        canvas_el.addEventListener('mousedown',function(e){ //Listener para pointer
-            dragStart = {
-                x: e.screenX,
-                y: e.screenY
+        /* Andres: entrada unificada con pointer events.
+           - 1 dedo / botón izquierdo: arrastrar inclina la vista (rot_x, rot_y).
+           - botón derecho: arrastrar-soltar horizontal aumenta la velocidad de rotación en Z.
+           - 2 dedos / 2 botones a la vez / doble click mantenido / botón central: arrastran el centro. */
+        canvas_el.style.touchAction = 'none';
+        canvas_el.addEventListener('contextmenu', function(e){ e.preventDefault(); });
+
+        var ptrs = {};                    // pointerId -> {x, y, type}
+        var lastDown = { t: 0, x: 0, y: 0 };
+        var dblPan = false;               // segundo click mantenido
+        var zDrag = 0;                    // arrastre horizontal acumulado con el botón derecho
+
+        function nTouch() {
+            var n = 0;
+            for( var k in ptrs ) { if( ptrs[k].type === 'touch' ) { n++; } }
+            return n;
+        }
+        function bits( b ) { var n = 0; while( b ) { n += b & 1; b >>= 1; } return n; }
+        function tilt( dx, dy ) {
+            gp.rot_x += dy / 100;
+            gp.rot_y += dx / 100;
+            sim.dirty = true;
+        }
+        function pan( dx, dy ) {
+            gp.panx = Math.max( -canvas_el.width, Math.min( canvas_el.width, gp.panx + dx ) );
+            gp.pany = Math.max( -canvas_el.height, Math.min( canvas_el.height, gp.pany + dy ) );
+            sim.dirty = true;
+        }
+
+        canvas_el.addEventListener('pointerdown', function(e){
+            ptrs[e.pointerId] = { x: e.clientX, y: e.clientY, type: e.pointerType };
+            try { canvas_el.setPointerCapture( e.pointerId ); } catch( err ) {}
+            if( e.pointerType === 'mouse' ) {
+                var now = Date.now();
+                dblPan = e.button === 0 && (now - lastDown.t < 350) &&
+                    Math.abs( e.clientX - lastDown.x ) < 8 && Math.abs( e.clientY - lastDown.y ) < 8;
+                lastDown = { t: dblPan ? 0 : now, x: e.clientX, y: e.clientY };
+                zDrag = 0;
             }
-            drag = true;
         });
 
-        canvas_el.addEventListener('mousemove',function(e){ //Listener para pointer
-            if (drag) {
-                dragEnd = {
-                    x: e.screenX,
-                    y: e.screenY
+        canvas_el.addEventListener('pointermove', function(e){
+            var p = ptrs[e.pointerId];
+            if( !p ) { return; }
+            var dx = e.clientX - p.x, dy = e.clientY - p.y;
+            p.x = e.clientX; p.y = e.clientY;
+
+            if( e.pointerType === 'touch' ) {
+                var n = nTouch();
+                if( n >= 2 ) { pan( dx / n, dy / n ); } else { tilt( dx, dy ); }
+            } else if( bits( e.buttons ) >= 2 || dblPan || (e.buttons & 4) ) {
+                pan( dx, dy );
+            } else if( e.buttons & 2 ) {
+                gp.rot_z += dx / 100; /* sigue al puntero mientras se arrastra */
+                zDrag += dx;
+                sim.dirty = true;
+            } else if( e.buttons & 1 ) {
+                tilt( dx, dy );
+            }
+        });
+
+        function pointerEnd( e ) {
+            if( !ptrs[e.pointerId] ) { return; }
+            delete ptrs[e.pointerId];
+            if( e.pointerType === 'mouse' ) {
+                if( e.type === 'pointerup' && e.button === 2 && Math.abs( zDrag ) > 3 ) {
+                    GalaxyAPI.addSpinZ( Math.max( -3, Math.min( 3, zDrag / 150 ) ) ); /* soltar = suma velocidad */
                 }
+                zDrag = 0;
+                dblPan = false;
             }
-            gp.rot_x += (dragEnd.y - dragStart.y)/100;
-            gp.rot_y += (dragEnd.x - dragStart.x)/100;
-            dragStart = dragEnd;
-        });
+        }
+        canvas_el.addEventListener('pointerup', pointerEnd);
+        canvas_el.addEventListener('pointercancel', pointerEnd);
 
-        canvas_el.addEventListener('mouseup',function(e) { //Listener para pointer
-            drag = false;
-        });
-        
-        canvas_el.addEventListener('touchstart', function(e){ //Listener para touch
-            dragStart = {
-                x: e.changedTouches[0].pageX,
-                y: e.changedTouches[0].pageY
-            }
-            drag = true;
-        });
-        
-        canvas_el.addEventListener('touchmove', function(e){ //Listener para touch
-            e.preventDefault();            
-                dragEnd = {
-                    x: e.changedTouches[0].pageX,
-                    y: e.changedTouches[0].pageY
-                }            
-            gp.rot_x += (dragEnd.y - dragStart.y)/100; 
-            gp.rot_y += (dragEnd.x - dragStart.x)/100;
-            dragStart = dragEnd;
-        });
+        /* Andres: los listeners 'pointerdown' que dibujaban/detectaban el menú play-pause
+           sobre el canvas se eliminaron: ahora lo reemplaza el panel de diales (dials.js). */
 
-        canvas_el.addEventListener('pointerdown', function(e) {
-            var r = this.getBoundingClientRect(),
-                x = e.clientX - r.left,
-                y = e.clientY - r.top;
-            if (x >= canvas_el.width / 2 - a/10 - a && x < canvas_el.width / 2 + a/10 + a && y >= canvas_el.height / 2 + 370 - 2*a && y < canvas_el.height / 2 + 370) {
-                simu = false; 
-                simuback = false;
-            }
-        })
-
-        canvas_el.addEventListener('pointerdown', function(e) {
-            var r = this.getBoundingClientRect(),
-                x = e.clientX - r.left,
-                y = e.clientY - r.top;
-            if (x >= canvas_el.width / 2 + 3*a && x < canvas_el.width / 2 + 5*a && y >= canvas_el.height / 2 + 370 - 2*a && y < canvas_el.height / 2 + 370) simu = true;
-        })
-        /*
-        canvas_el.addEventListener('pointerdown', function(e) {
-            var r = this.getBoundingClientRect(),
-                x = e.clientX - r.left,
-                y = e.clientY - r.top;
-            if (x >= canvas_el.width / 2 - 5*a && x < canvas_el.width / 2 - 3*a && y >= canvas_el.height / 2 + 370 - 2*a && y < canvas_el.height / 2 + 370) simuback = true;
-        })*/
-        
         var num = 8.0, keys = [];
 
         function update() {
 
-            if (keys[38]) { //Andres: Zoom in with ArrowUp key.
+            if (keys[18] && keys[38]) { //Andres: Alt+Up mueve el centro de la visualización hacia arriba.
+                pan( 0, -4 );
+            }
+
+            if (keys[18] && keys[40]) { //Andres: Alt+Down mueve el centro hacia abajo.
+                pan( 0, 4 );
+            }
+
+            if (!keys[18] && keys[38]) { //Andres: Zoom in with ArrowUp key.
                 if (num > 2.0){
                     num--;
                 }
                 else {num = 2.0}
             }
 
-            if (keys[40]) { //Andres: Zoom out with ArrowDown key.
+            if (!keys[18] && keys[40]) { //Andres: Zoom out with ArrowDown key.
                 if (num < 40.0){
                     num++;
                 }
                 else {num = 40.0}
-            }
-
-            if (keys[80]) { //Andres: Pause simulation with P key.
-                simu = false;
-            }
-
-            if (keys[76]) { //Andres: Restart simulation with L key.
-                simu = true;
             }
 
             if (keys[83]) { //Andres: Stop spin with S key.
@@ -261,31 +572,80 @@ function Universe() {
             if (keys[87]) { //Andres: Restart spin with W key.
                 spin = true;
             }
-            
+
             updateScale();
             setTimeout(update, 10);
         }
 
         function updateScale() { //Andres: Actualiza escala.
             var gp = universe;
-            gp.scale = (canvas_el.width + canvas_el.height) / num;
+            var s = (canvas_el.width + canvas_el.height) / num;
+            if( s !== gp.scale ) {
+                gp.scale = s;
+                sim.dirty = true;
+            }
         }
 
+        function fitCanvas() { //Resize to the viewport without restarting the simulation.
+            var w = document.documentElement.clientWidth || window.innerWidth;
+            var h = document.documentElement.clientHeight || window.innerHeight;
+            if( !w || !h ) {
+                return;
+            }
+            canvas_el.width = w;
+            canvas_el.height = h;
+            gp.midx = w / 2;
+            gp.midy = h / 2;
+            gp.midz = h / 2;
+            updateScale();
+            canvas_ctx.clearRect( 0, 0, w, h );
+            sim.dirty = true;
+        }
+
+        window.addEventListener( 'resize', fitCanvas );
+
         update();
-        
+
+        function isTyping( e ) { //Andres: no interpretar teclas mientras se escribe en un campo (p. ej. la duración).
+            var t = e.target && e.target.tagName;
+            return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT';
+        }
+
         document.body.addEventListener('keydown', function (e) { //Andres: Listener para keydown.
+            if (isTyping(e)) { return; }
             keys[e.keyCode] = true;
+            if (e.altKey) { keys[18] = true; }
+
+            if (e.keyCode === 38 || e.keyCode === 40) {
+                if (e.altKey) { e.preventDefault(); }
+            }
+            if (e.repeat || e.ctrlKey || e.metaKey) { return; }
+
+            if (e.keyCode === 80) { //Andres: P pausa / despausa (reemplaza a P + L).
+                GalaxyAPI.togglePause();
+            } else if (e.keyCode === 37 && !e.altKey) { //Andres: Left suma velocidad de giro en Z hacia la izquierda.
+                GalaxyAPI.addSpinZ( -SPINZ_KEY_STEP );
+            } else if (e.keyCode === 39 && !e.altKey) { //Andres: Right suma velocidad de giro en Z hacia la derecha.
+                GalaxyAPI.addSpinZ( SPINZ_KEY_STEP );
+            } else if (e.keyCode === 67) { //Andres: C recentra la visualización.
+                gp.panx = 0; gp.pany = 0; sim.dirty = true;
+            }
         });
+        window.addEventListener('blur', function () { keys.length = 0; });
         document.body.addEventListener('keyup', function (e) { //Andres: Listener para keyup.
             keys[e.keyCode] = false;
+            if (!e.altKey) { keys[18] = false; }
         });
 
         init_galaxy();
+
+        if( window.GalaxyControls ) { //Andres: panel de diales (dials.js).
+            window.GalaxyControls.init( GalaxyAPI, document.body );
+        }
     }
 }
 
 var universe = new Universe();
-var drawInterval = null;
 
 function startover() {
     var gp = universe;
@@ -293,12 +653,13 @@ function startover() {
     var w1, w2; /* more tmp */
     var d, v, w, h; /* yet more tmp */
 
-    clearInterval( drawInterval );
-
     gp.step = 0;
-    gp.rot_y = 0;
-    gp.rot_x = 0;
     gp.rot_z = 0; /* Andres: agregando rotacion z. */
+    /* Andres: la orientación de la vista (rot_x, rot_y) se conserva al generar un universo
+       nuevo, porque ahora se maneja con los diales. */
+
+    sim.stepsPerSec = 1000 / delay;
+    gp.f_hititerations = Math.max( 10, Math.round( duration * sim.stepsPerSec / 4 ) );
 
     var ngalaxies = batchcount;
     if( ngalaxies < -MINGALAXIES ) {
@@ -307,39 +668,38 @@ function startover() {
         ngalaxies = MINGALAXIES;
     }
 
-    gp.galaxies = [];
-    for( i = 0; i < ngalaxies; ++i ) {
-        gp.galaxies[i] = new Galaxy();
-    }
+    var S = { g: [] };
+    var totalStars = 0;
 
     for( i = 0; i < ngalaxies; ++i ) {
-        var gt = gp.galaxies[i];
         var sinw1, sinw2, cosw1, cosw2;
 
-        var r = Math.round( NRAND( COLORBASE ) / COLORSTEP ) * COLORSTEP;
-        var g = Math.round( NRAND( COLORBASE ) / COLORSTEP ) * COLORSTEP;
-        var b = Math.round( NRAND( COLORBASE ) / COLORSTEP ) * COLORSTEP;
+        // COLORSTEP is the color granularity (1 = 4096 colors, 15 = 7).
+        // Fall back to 1 for a non-positive or non-integer value.
+        var colorStep = (COLORSTEP >= 1) ? Math.floor( COLORSTEP ) : 1;
+
+        var r = Math.round( NRAND( COLORBASE ) / colorStep ) * colorStep;
+        var g = Math.round( NRAND( COLORBASE ) / colorStep ) * colorStep;
+        var b = Math.round( NRAND( COLORBASE ) / colorStep ) * colorStep;
         if( r + g + b == 0 ) {
             // Galaxies should not have black stars.
-            r = COLORSTEP;
-            g = COLORSTEP;
-            b = COLORSTEP;
+            r = colorStep;
+            g = colorStep;
+            b = colorStep;
         }
 
-        //if((r == 255 & g == 0 & b == 0) && (r == 0 & g == 0 & b == 255)){
-        gt.galcol = "#" + r.toString(16) + g.toString(16) + b.toString(16);
-        //}
+        // Each channel is a 4-bit level: clamp to 0..15 so the color is always
+        // a valid 3-digit hex shorthand (#abc -> #aabbcc). Rounding above 15
+        // would emit a 2-digit component and an invalid color string.
+        r = Math.min( Math.max( r, 0 ), 15 );
+        g = Math.min( Math.max( g, 0 ), 15 );
+        b = Math.min( Math.max( b, 0 ), 15 );
 
-        var nstars = (NRAND( MAX_STARS / 2 )) + MAX_STARS / 2;
-        gt.stars = [];
-        gt.oldpoints = [];
-        gt.newpoints = [];
-
-        for( j = 0; j < nstars; j++ ) {
-            gt.stars[j] = new Star();
-            gt.oldpoints[j] = new XPoint();
-            gt.newpoints[j] = new XPoint();
-        }
+        var nstars = Math.floor( (NRAND( MAX_STARS / 2 )) + MAX_STARS / 2 );
+        var gt = newGalaxyState( nstars );
+        gt.col = "#" + r.toString(16) + g.toString(16) + b.toString(16);
+        S.g.push( gt );
+        totalStars += nstars;
 
         w1 = 2.0 * Math.PI * FLOATRAND();
         w2 = 2.0 * Math.PI * FLOATRAND();
@@ -358,22 +718,19 @@ function startover() {
         gp.mat[2][1] = -sinw1 * cosw2;
         gp.mat[2][2] = cosw1 * cosw2;
 
-        gt.vel.x = FLOATRAND() * 2.0 - 1.0;
-        gt.vel.y = FLOATRAND() * 2.0 - 1.0;
-        gt.vel.z = FLOATRAND() * 2.0 - 1.0;
-        gt.pos.x = -gt.vel.x * DELTAT * gp.f_hititerations + FLOATRAND() - 0.5;
-        gt.pos.y = -gt.vel.y * DELTAT * gp.f_hititerations + FLOATRAND() - 0.5;
-        gt.pos.z = -gt.vel.z * DELTAT * gp.f_hititerations + FLOATRAND() - 0.5;
+        gt.vel[0] = FLOATRAND() * 2.0 - 1.0;
+        gt.vel[1] = FLOATRAND() * 2.0 - 1.0;
+        gt.vel[2] = FLOATRAND() * 2.0 - 1.0;
+        gt.pos[0] = -gt.vel[0] * DELTAT * gp.f_hititerations + FLOATRAND() - 0.5;
+        gt.pos[1] = -gt.vel[1] * DELTAT * gp.f_hititerations + FLOATRAND() - 0.5;
+        gt.pos[2] = -gt.vel[2] * DELTAT * gp.f_hititerations + FLOATRAND() - 0.5;
 
         gt.mass = (FLOATRAND() * 1000.0) + 1;
 
         gp.size = GALAXYRANGESIZE * FLOATRAND() + GALAXYMINSIZE;
 
         for( j = 0; j < nstars; ++j ) {
-            var st = gt.stars[j];
-            var oldp = gt.oldpoints[j];
-            var newp = gt.newpoints[j];
-
+            var j3 = 3 * j;
             var sinw, cosw;
 
             w = 2.0 * Math.PI * FLOATRAND();
@@ -385,227 +742,112 @@ function startover() {
                 h = -h;
             }
 
-            st.pos.x = gp.mat[0][0] * d * cosw + gp.mat[1][0] * d * sinw +
-                gp.mat[2][0] * h + gt.pos.x;
-            st.pos.y = gp.mat[0][1] * d * cosw + gp.mat[1][1] * d * sinw +
-                gp.mat[2][1] * h + gt.pos.y;
-            st.pos.z = gp.mat[0][2] * d * cosw + gp.mat[1][2] * d * sinw +
-                gp.mat[2][2] * h + gt.pos.z;
+            gt.spos[j3]     = gp.mat[0][0] * d * cosw + gp.mat[1][0] * d * sinw +
+                gp.mat[2][0] * h + gt.pos[0];
+            gt.spos[j3 + 1] = gp.mat[0][1] * d * cosw + gp.mat[1][1] * d * sinw +
+                gp.mat[2][1] * h + gt.pos[1];
+            gt.spos[j3 + 2] = gp.mat[0][2] * d * cosw + gp.mat[1][2] * d * sinw +
+                gp.mat[2][2] * h + gt.pos[2];
 
             v = Math.sqrt( gt.mass * QCONS / Math.sqrt( d * d + h * h ) );
-            st.vel.x = -gp.mat[0][0] * v * sinw + gp.mat[1][0] * v * cosw +
-                gt.vel.x;
-            st.vel.y = -gp.mat[0][1] * v * sinw + gp.mat[1][1] * v * cosw +
-                gt.vel.y;
-            st.vel.z = -gp.mat[0][2] * v * sinw + gp.mat[1][2] * v * cosw +
-                gt.vel.z;
+            gt.svel[j3]     = -gp.mat[0][0] * v * sinw + gp.mat[1][0] * v * cosw +
+                gt.vel[0];
+            gt.svel[j3 + 1] = -gp.mat[0][1] * v * sinw + gp.mat[1][1] * v * cosw +
+                gt.vel[1];
+            gt.svel[j3 + 2] = -gp.mat[0][2] * v * sinw + gp.mat[1][2] * v * cosw +
+                gt.vel[2];
 
-            st.vel.x *= DELTAT;
-            st.vel.y *= DELTAT;
-            st.vel.z *= DELTAT;
-
-            oldp.x = 0;
-            oldp.y = 0;
-            newp.x = 0;
-            newp.y = 0;
+            gt.svel[j3]     *= DELTAT;
+            gt.svel[j3 + 1] *= DELTAT;
+            gt.svel[j3 + 2] *= DELTAT;
         }
     }
 
+    /* Keyframes: K más grande cuando hay más estrellas, así el costo de reconstruir
+       un instante (K pasos) se mantiene parecido. */
+    sim.K = Math.min( 200, Math.max( 10, Math.ceil( 200000 / Math.max( totalStars, 1 ) ) ) );
+    sim.maxKf = Math.max( 4, Math.floor( KEYFRAME_BUDGET / (8 * stateLength( S )) ) );
+    sim.live = S;
+    sim.builder = cloneState( S );
+    sim.kf = [ snapshot( S ) ];
+    sim.liveStep = 0;
+    sim.tPos = 0;
+    sim.dir = 1; /* igual que el original: arranca simulando */
+    sim.speed = 1;
+    sim.clearTracks = true;
+    applyDuration( duration );
+
     canvas_ctx.clearRect( 0, 0, canvas_el.width, canvas_el.height );
+    sim.dirty = true;
+}
 
-    if( 0 ) {
-        console.log( "ngalaxies=%d, f_hititerations=%d\n", ngalaxies, gp.f_hititerations );
-        console.log( "f_deltat=%g\n", DELTAT );
-        console.log( "Screen: " );
+var loopStarted = false, lastTs = null;
+
+function frame( ts ) {
+    requestAnimationFrame( frame );
+
+    var dt = (lastTs === null) ? 0 : Math.min( (ts - lastTs) / 1000, 0.1 );
+    lastTs = ts;
+
+    tick( dt );
+    if( sim.dirty ) {
+        draw_galaxy();
     }
-
-    drawInterval = setInterval( draw_galaxy, delay );
+    if( GalaxyAPI.onFrame ) {
+        GalaxyAPI.onFrame( GalaxyAPI.getStatus() );
+    }
 }
 
 function init_galaxy() {
     var gp = universe;
     var num = 8.0;
 
-    gp.f_hititerations = cycles;
-
     gp.scale = (canvas_el.width + canvas_el.height) / num; //Andres: Original 8.0
     gp.midx =  canvas_el.width  / 2;
     gp.midy =  canvas_el.height / 2;
-    gp.midz =  canvas_el.deep / 2; //Andres: crea gp.midz
+    gp.midz =  canvas_el.height / 2; //Andres: crea gp.midz
     startover();
+
+    if( !loopStarted ) {
+        loopStarted = true;
+        requestAnimationFrame( frame );
+    }
 }
 
+/* Dibuja el estado actual (sim.live) con la orientación de la vista actual. */
 function draw_galaxy() {
-    var gp = universe;
-    var d, eps, cox, six, cor, sir, coz, siz;  /* tmp */
-    var i, j, k; /* more tmp */
-    var dummy = null;
+    var gp = universe, ctx = canvas_ctx;
+    var cox, six, cor, sir;
+    var i, j;
 
-    if( !tracks ) {
-        canvas_ctx.clearRect( 0, 0, canvas_el.width, canvas_el.height );
-    }
-
-    if( spin ) {
-        gp.rot_y += 0.02;
-        gp.rot_x += 0.00;
-        gp.rot_z += 0.00; /* Andres: agregando rotacion z. */
+    if( !tracks || sim.clearTracks ) {
+        ctx.clearRect( 0, 0, canvas_el.width, canvas_el.height );
+        sim.clearTracks = false;
     }
 
     cox = Math.cos( gp.rot_y );
     six = Math.sin( gp.rot_y );
     cor = Math.cos( gp.rot_x );
     sir = Math.sin( gp.rot_x );
-    coz = Math.cos( gp.rot_z ); //
-    siz = Math.sin( gp.rot_z ); //
 
+    var scale = gp.scale, midx = gp.midx + gp.panx, midy = gp.midy + gp.pany;
+    var cz = Math.cos( gp.rot_z ), sz = Math.sin( gp.rot_z ); /* Andres: rotación en el plano de la pantalla (eje Z) */
 
-    eps = 1/(EPSILON * sqrt_EPSILON * DELTAT * DELTAT * QCONS);
+    for( i = 0; i < sim.live.g.length; ++i ) {
+        var gt = sim.live.g[i], sp = gt.spos, n = gt.n;
+        ctx.fillStyle = gt.col;
 
-    for( i = 0; i < gp.galaxies.length; ++i ) {
-        var gt = gp.galaxies[i];
-
-        for( j = 0; j < gt.stars.length; ++j ) {
-            var st = gt.stars[j];
-            var newp = gt.newpoints[j];
-            var v0 = st.vel.x;
-            var v1 = st.vel.y;
-            var v2 = st.vel.z;
-
-            for( k = 0; k < gp.galaxies.length; ++k ) {
-                var gtk = gp.galaxies[k];
-                var d0 = gtk.pos.x - st.pos.x;
-                var d1 = gtk.pos.y - st.pos.y;
-                var d2 = gtk.pos.z - st.pos.z;
-
-                d = d0 * d0 + d1 * d1 + d2 * d2;
-                if( d > EPSILON ) {
-                    d = gtk.mass / (d * Math.sqrt( d )) * DELTAT * DELTAT * QCONS;
-                } else {
-                    d = gtk.mass / (eps * Math.sqrt( eps ));
-                }
-
-                v0 += d0 * d;
-                v1 += d1 * d;
-                v2 += d2 * d;
-            }
-            
-            if (simu){ /*Andres: si simu es TRUE actualiza velocidades y posiciones.*/
-            st.vel.x = v0;
-            st.vel.y = v1;
-            st.vel.z = v2;
-
-            st.pos.x += v0;
-            st.pos.y += v1;
-            st.pos.z += v2;
-            } 
-
-            newp.x = (((cox * st.pos.x) - (six * st.pos.z)) * gp.scale) + gp.midx;
-            newp.y = (((cor * st.pos.y) - (sir * ((six * st.pos.x) + (cox * st.pos.z)))) * gp.scale) + gp.midy;
-            newp.z = (((cor * st.pos.y) - (sir * ((six * st.pos.x) + (cox * st.pos.z)))) * gp.scale) + gp.midz; /* Andres: testing... */
-        } 
-
-        for( k = i + 1; k < gp.galaxies.length; ++k ) {
-            gtk = gp.galaxies[k];
-            d0 = gtk.pos.x - gt.pos.x;
-            d1 = gtk.pos.y - gt.pos.y;
-            d2 = gtk.pos.z - gt.pos.z;
-
-            d = d0 * d0 + d1 * d1 + d2 * d2;
-            if( d > EPSILON ) {
-                d = 1 / (d * Math.sqrt( d )) * DELTAT * QCONS;
-            } else {
-                d = 1 / (EPSILON * sqrt_EPSILON) * DELTAT * QCONS;
-            }
-
-            d0 *= d;
-            d1 *= d;
-            d2 *= d;
-            gt.vel.x += d0 * gtk.mass;
-            gt.vel.y += d1 * gtk.mass;
-            gt.vel.z += d2 * gtk.mass;
-            gtk.vel.x -= d0 * gt.mass;
-            gtk.vel.y -= d1 * gt.mass;
-            gtk.vel.z -= d2 * gt.mass;
+        for( j = 0; j < n; ++j ) {
+            var j3 = 3 * j;
+            var x = sp[j3], y = sp[j3 + 1], z = sp[j3 + 2];
+            var X = ((cox * x) - (six * z)) * scale;
+            var Y = ((cor * y) - (sir * ((six * x) + (cox * z)))) * scale;
+            ctx.fillRect( X * cz - Y * sz + midx, X * sz + Y * cz + midy, 1, 1 );
         }
-
-        if (simu){ /*Andres: si simu es TRUE dibuja los puntos y actualiza variables.*/
-            gt.pos.x += gt.vel.x * DELTAT;
-            gt.pos.y += gt.vel.y * DELTAT;
-            gt.pos.z += gt.vel.z * DELTAT;
-
-            XDrawPoints( gt );
-
-            dummy = gt.oldpoints;
-            gt.oldpoints = gt.newpoints;
-            gt.newpoints = dummy;
-            } else {
-            XDrawPoints( gt ); /*Andres: si simu FALSE, dibuja los puntos, pero no actualiza variables.*/
-        }
-        /*
-        if (simuback){ //Andres: si back es TRUE dibuja los puntos y actualiza variables.
-            gt.pos.x -= gt.vel.x * DELTAT;
-            gt.pos.y -= gt.vel.y * DELTAT;
-            gt.pos.z -= gt.vel.z * DELTAT;
-
-            XDrawPoints( gt );
-
-            dummy = gt.oldpoints;
-            gt.oldpoints = gt.newpoints;
-            gt.newpoints = dummy;
-            } else {
-            XDrawPoints( gt ); //Andres: si back FALSE, dibuja los puntos, pero no actualiza variables.
-            }*/
-
     }
 
-    gp.step++;
-    if( gp.step > gp.f_hititerations * 4 ) {
-        startover();
-    }
-
-    XMenu();
-}
-
-function XMenu(){ /* Andres: Crea Menu de Comandos. */
-    var PBX = canvas_el.width / 2 - 3*a; //Comando PB Play Backward
-    var PBY = canvas_el.height / 2 + 370;
-    var PAX = canvas_el.width / 2; //Comando PA Pause 
-    var PAY = canvas_el.height / 2 + 370;
-    var PFX = canvas_el.width / 2 + 3*a; //Comando PF Play Forward 
-    var PFY = canvas_el.height / 2 + 370;
-    /*
-    canvas_ctx.beginPath();
-    canvas_ctx.moveTo(PBX, PBY);
-    canvas_ctx.lineTo(PBX, PBY-2*a);
-    canvas_ctx.lineTo(PBX-Math.sqrt(4*a*a-a*a), PBY-a); //sqrt(4*a*a-a*a)
-    canvas_ctx.closePath();
-    canvas_ctx.lineWidth = a/6;
-    canvas_ctx.strokeStyle = '#FF0000';
-    canvas_ctx.stroke();*/
-
-    canvas_ctx.beginPath();
-    canvas_ctx.moveTo(PFX, PFY);
-    canvas_ctx.lineTo(PFX, PFY-2*a);
-    canvas_ctx.lineTo(PFX+Math.sqrt(4*a*a-a*a), PFY-a); //sqrt(4*a*a-a*a)
-    canvas_ctx.closePath();
-    canvas_ctx.lineWidth = a/6;
-    canvas_ctx.strokeStyle = '#FF0000';
-    canvas_ctx.stroke();
-
-    canvas_ctx.beginPath();
-    canvas_ctx.rect(PAX-a/10, PAY, -a, -2*a);
-    canvas_ctx.rect(PAX+a/10+a, PAY, -a, -2*a);
-    canvas_ctx.lineWidth = a/6;
-    canvas_ctx.strokeStyle = '#FF0000';
-    canvas_ctx.stroke();
-}
-
-function XDrawPoints( gt ) {
-    for( var i = 0; i < gt.newpoints.length; i++ ) {
-        var newp = gt.newpoints[i];
-        canvas_ctx.fillStyle = gt.galcol;
-        canvas_ctx.fillRect( newp.x, newp.y, 1, 1 );
-    }
+    gp.step = sim.liveStep;
+    sim.dirty = false;
 }
 
 function buildForm( universeDiv ) {
@@ -613,11 +855,11 @@ function buildForm( universeDiv ) {
     div.innerHTML =
 '<h1 style="text-align:center; font-size:16pt">Galactic Collisions</h1>\
 <div style="text-align:center; color:gray;">\
-<label title="Delay in milliseconds (10 - 1000)">\
+<label title="Delay in milliseconds per simulation step at 1x (10 - 1000)">\
 Animation Delay: <input id="delay" type="text" size="6" value="10" />\
 </label><br />\
-<label title="Duration (10 - 1000)">\
-Duration: <input id="cycles" type="text" size="6" value="250" />\
+<label title="Timeline duration in seconds (1 - 120). It can be changed later from the dial panel.">\
+Duration (s): <input id="duration" type="text" size="6" value="10" />\
 </label><br />\
 <label title="Max number of stars per galaxy (10 - 10000)">\
 Max number of stars per galaxy: <input id="maxstars" type="text" size="6" value="3000" />\
@@ -639,6 +881,22 @@ Spin view? <input id="spin" type="checkbox" checked="checked" />\
     return div;
 }
 
+// Read a numeric form field, coerce it to an integer within [min, max], and
+// write the accepted value back so the user sees what will actually be used.
+function readClampedInt( selector, min, max, fallback ) {
+    var field = jQuery( selector );
+    var value = parseInt( field.val(), 10 );
+
+    if( isNaN( value ) ) {
+        value = fallback;
+    }
+
+    value = Math.min( Math.max( value, min ), max );
+    field.val( value );
+
+    return value;
+}
+
 function refresh_galaxy() {
     var universeDiv = document.createElement('div');
     var form = buildForm( universeDiv );
@@ -650,12 +908,14 @@ function refresh_galaxy() {
 
             jQuery('#btnStart').empty();
             jQuery('<button>Start!</button>').click( function () {
-                delay = parseInt( jQuery('#delay').val() );
-                cycles = parseInt( jQuery('#cycles').val() );
-                MAX_STARS = parseInt( jQuery('#maxstars').val() );
-                COLORSTEP = parseInt( jQuery('#colorstep').val() );
-                tracks = (jQuery('#tracks').attr('checked'))? true : false;
-                spin = (jQuery('#spin').attr('checked'))? true : false;
+                delay = readClampedInt( '#delay', 10, 1000, 10 );
+                duration = readClampedInt( '#duration', 1, MAX_DURATION, 10 );
+                MAX_STARS = readClampedInt( '#maxstars', 10, 10000, 3000 );
+                COLORSTEP = readClampedInt( '#colorstep', 1, 15, 3 );
+                /* Andres: jQuery 1.5.1 no tiene .prop() y .attr('checked') lee el atributo
+                   original (no el estado actual del checkbox), por eso se lee directo del DOM. */
+                tracks = document.getElementById('tracks').checked;
+                spin = document.getElementById('spin').checked;
 
                 universeDiv.removeChild(form);
                 universe.onReady( universeDiv );
